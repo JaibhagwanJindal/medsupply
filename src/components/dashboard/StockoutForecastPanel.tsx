@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import {
   Bar,
   BarChart,
@@ -36,25 +37,40 @@ export function StockoutForecastPanel({
   visibleAssessments,
   onNavigate,
 }: StockoutForecastPanelProps) {
-  const urgentLines = [...visibleAssessments]
-    .filter((a) => a.riskLevel !== "healthy")
-    .sort((a, b) => (a.daysRemaining ?? 999) - (b.daysRemaining ?? 999));
+  const { urgentLines, chartData } = useMemo(() => {
+    const urgent: StockoutAssessment[] = [];
+    const minByMedicine = new Map<string, StockoutAssessment>();
 
-  const chartData = medicines.map((med) => {
-    const lines = visibleAssessments.filter((a) => a.medicineId === med.id);
-    const minLine = [...lines].sort(
-      (a, b) => (a.daysRemaining ?? 999) - (b.daysRemaining ?? 999),
-    )[0];
-    const days = minLine?.daysRemaining ?? 30;
-    return {
-      medicine: med.name.split(" ")[0],
-      fullName: med.name,
-      facility: minLine?.facilityName ?? "N/A",
-      daysRemaining: Math.min(35, days),
-      actualDays: minLine?.daysRemaining ?? null,
-      riskLevel: minLine?.riskLevel ?? "healthy",
-    };
-  });
+    for (const assessment of visibleAssessments) {
+      if (assessment.riskLevel !== "healthy") {
+        urgent.push(assessment);
+      }
+      const existing = minByMedicine.get(assessment.medicineId);
+      if (
+        !existing ||
+        (assessment.daysRemaining ?? 999) < (existing.daysRemaining ?? 999)
+      ) {
+        minByMedicine.set(assessment.medicineId, assessment);
+      }
+    }
+
+    urgent.sort((a, b) => (a.daysRemaining ?? 999) - (b.daysRemaining ?? 999));
+
+    const chart = medicines.map((med) => {
+      const minLine = minByMedicine.get(med.id);
+      const days = minLine?.daysRemaining ?? 30;
+      return {
+        medicine: med.name.split(" ")[0],
+        fullName: med.name,
+        facility: minLine?.facilityName ?? "N/A",
+        daysRemaining: Math.min(35, days),
+        actualDays: minLine?.daysRemaining ?? null,
+        riskLevel: minLine?.riskLevel ?? "healthy",
+      };
+    });
+
+    return { urgentLines: urgent, chartData: chart };
+  }, [medicines, visibleAssessments]);
 
   return (
     <section

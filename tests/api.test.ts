@@ -25,6 +25,7 @@ describe("Supply Intelligence GET API Routes", () => {
     expect(body.isSimulatedData).toBe(true);
     expect(body.kpis.totalMedicinesTracked).toBe(8);
     expect(body.stockoutAssessments).toHaveLength(8);
+    expect(body.expirySummaries).toHaveLength(8);
   });
 
   it("filters inventory, forecast, redistribution, and procurement routes cleanly", async () => {

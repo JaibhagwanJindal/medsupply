@@ -1,8 +1,4 @@
-interface RateLimitEntry {
-  timestamps: number[];
-}
-
-const store = new Map<string, RateLimitEntry>();
+const store = new Map<string, number[]>();
 const MAX_STORE_ENTRIES = 500;
 
 export interface RateLimitResult {
@@ -12,7 +8,8 @@ export interface RateLimitResult {
 }
 
 /**
- * Simple in-memory sliding-window rate limiter for API route protection.
+ * In-memory sliding-window rate limiter with O(1) bounded eviction and
+ * in-place timestamp pruning.
  */
 export function checkRateLimit(
   key: string,
@@ -21,20 +18,25 @@ export function checkRateLimit(
   now = Date.now(),
 ): RateLimitResult {
   if (store.size > MAX_STORE_ENTRIES) {
-    // Evict oldest entries to prevent unbounded memory growth
     const firstKey = store.keys().next().value;
     if (firstKey !== undefined) {
       store.delete(firstKey);
     }
   }
 
-  const entry = store.get(key) ?? { timestamps: [] };
-  const cutoff = now - windowMs;
-  const recent = entry.timestamps.filter((ts) => ts > cutoff);
+  let timestamps = store.get(key);
+  if (!timestamps) {
+    timestamps = [];
+    store.set(key, timestamps);
+  }
 
-  if (recent.length >= limit) {
-    const oldest = recent[0] ?? now;
-    store.set(key, { timestamps: recent });
+  const cutoff = now - windowMs;
+  while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+    timestamps.shift();
+  }
+
+  if (timestamps.length >= limit) {
+    const oldest = timestamps[0] ?? now;
     return {
       allowed: false,
       remaining: 0,
@@ -42,11 +44,10 @@ export function checkRateLimit(
     };
   }
 
-  recent.push(now);
-  store.set(key, { timestamps: recent });
+  timestamps.push(now);
   return {
     allowed: true,
-    remaining: Math.max(0, limit - recent.length),
+    remaining: Math.max(0, limit - timestamps.length),
     resetAfterMs: windowMs,
   };
 }

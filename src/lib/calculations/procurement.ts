@@ -24,6 +24,8 @@ const DEFAULT_PROCUREMENT_OPTIONS: Required<
   supplierLeadTimeExtraDays: 0,
 };
 
+const INT_FORMATTER = new Intl.NumberFormat("en-US");
+
 /**
  * Generates deterministic procurement recommendations for facility-medicine pairs
  * where current net stock plus confirmed incoming stock cannot cover lead-time demand,
@@ -116,10 +118,10 @@ export function generateProcurementRecommendations(params: {
     }
 
     const explanation =
-      `Order ${suggestedOrderQuantity.toLocaleString()} ${medicine.unit} of ${medicine.name} for ${assessment.facilityName}. ` +
-      `Net stock (${effectiveNetStock.toLocaleString()}) + confirmed incoming (${assessment.confirmedIncomingStock.toLocaleString()}) ` +
-      `falls ${rawShortfall.toLocaleString()} ${medicine.unit} short of ${totalCoverWindowDays}-day demand (${forecastDemandDuringWindow.toLocaleString()}) + safety stock (${assessment.safetyStock.toLocaleString()})` +
-      `${suggestedOrderQuantity > rawShortfall ? ` (raised to MOQ of ${medicine.minOrderQuantity.toLocaleString()})` : ""}. ` +
+      `Order ${INT_FORMATTER.format(suggestedOrderQuantity)} ${medicine.unit} of ${medicine.name} for ${assessment.facilityName}. ` +
+      `Net stock (${INT_FORMATTER.format(effectiveNetStock)}) + confirmed incoming (${INT_FORMATTER.format(assessment.confirmedIncomingStock)}) ` +
+      `falls ${INT_FORMATTER.format(rawShortfall)} ${medicine.unit} short of ${totalCoverWindowDays}-day demand (${INT_FORMATTER.format(forecastDemandDuringWindow)}) + safety stock (${INT_FORMATTER.format(assessment.safetyStock)})` +
+      `${suggestedOrderQuantity > rawShortfall ? ` (raised to MOQ of ${INT_FORMATTER.format(medicine.minOrderQuantity)})` : ""}. ` +
       `Supplier lead time is ${effectiveLeadTimeDays} days.`;
 
     recommendations.push({

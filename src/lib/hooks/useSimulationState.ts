@@ -31,22 +31,18 @@ export const DEFAULT_SIMULATION_STATE: PersistedSimulationState = {
 let cachedRawSnapshot: string | null = null;
 let cachedParsedState: PersistedSimulationState = DEFAULT_SIMULATION_STATE;
 
+function isValidScenario(value: unknown): value is ScenarioId {
+  return value === "normal" || value === "demand-surge" || value === "supplier-delay";
+}
+
 function sanitizeState(raw: string | null): PersistedSimulationState {
-  if (!raw) {
-    return DEFAULT_SIMULATION_STATE;
-  }
-  if (raw === cachedRawSnapshot) {
-    return cachedParsedState;
-  }
+  if (!raw) return DEFAULT_SIMULATION_STATE;
+  if (raw === cachedRawSnapshot) return cachedParsedState;
+
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedSimulationState>;
     const sanitized: PersistedSimulationState = {
-      scenarioId:
-        parsed.scenarioId === "normal" ||
-        parsed.scenarioId === "demand-surge" ||
-        parsed.scenarioId === "supplier-delay"
-          ? parsed.scenarioId
-          : "normal",
+      scenarioId: isValidScenario(parsed.scenarioId) ? parsed.scenarioId : "normal",
       selectedFacilityId:
         typeof parsed.selectedFacilityId === "string" ? parsed.selectedFacilityId : "all",
       demandMultiplier:
@@ -95,12 +91,11 @@ function getServerSnapshot(): PersistedSimulationState {
 }
 
 function subscribe(callback: () => void): () => void {
-  const handleChange = () => callback();
-  window.addEventListener("storage", handleChange);
-  window.addEventListener(CHANGE_EVENT, handleChange);
+  window.addEventListener("storage", callback);
+  window.addEventListener(CHANGE_EVENT, callback);
   return () => {
-    window.removeEventListener("storage", handleChange);
-    window.removeEventListener(CHANGE_EVENT, handleChange);
+    window.removeEventListener("storage", callback);
+    window.removeEventListener(CHANGE_EVENT, callback);
   };
 }
 
@@ -116,23 +111,12 @@ function writeSnapshot(next: PersistedSimulationState): void {
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
-/**
- * Toggles `id` inside `target` while ensuring it is removed from `opposite`.
- */
-function toggleExclusiveId(
-  target: string[],
-  opposite: string[],
-  id: string,
-): { target: string[]; opposite: string[] } {
-  const exists = target.includes(id);
-  return {
-    target: exists ? target.filter((x) => x !== id) : [...target, id],
-    opposite: opposite.filter((x) => x !== id),
-  };
+function toggleInList(list: string[], id: string): string[] {
+  return list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
 }
 
 /**
- * React 19 SSR-safe hook backed by `useSyncExternalStore` for persisting
+ * SSR-safe hook backed by `useSyncExternalStore` for persisting
  * interactive scenario & simulation selections in `localStorage`.
  */
 export function useSimulationState() {
@@ -140,60 +124,41 @@ export function useSimulationState() {
 
   const updateState = useCallback(
     (updater: (prev: PersistedSimulationState) => PersistedSimulationState) => {
-      const next = updater(getClientSnapshot());
-      writeSnapshot(next);
+      writeSnapshot(updater(getClientSnapshot()));
     },
     [],
   );
 
   const toggleTransfer = useCallback(
     (id: string, action: "approve" | "reject") => {
-      updateState((prev) => {
-        if (action === "approve") {
-          const { target, opposite } = toggleExclusiveId(
-            prev.approvedTransferIds,
-            prev.rejectedTransferIds,
-            id,
-          );
-          return { ...prev, approvedTransferIds: target, rejectedTransferIds: opposite };
-        }
-        const { target, opposite } = toggleExclusiveId(
-          prev.rejectedTransferIds,
-          prev.approvedTransferIds,
-          id,
-        );
-        return { ...prev, rejectedTransferIds: target, approvedTransferIds: opposite };
-      });
+      updateState((prev) => ({
+        ...prev,
+        approvedTransferIds:
+          action === "approve"
+            ? toggleInList(prev.approvedTransferIds, id)
+            : prev.approvedTransferIds.filter((x) => x !== id),
+        rejectedTransferIds:
+          action === "reject"
+            ? toggleInList(prev.rejectedTransferIds, id)
+            : prev.rejectedTransferIds.filter((x) => x !== id),
+      }));
     },
     [updateState],
   );
 
   const toggleProcurement = useCallback(
     (id: string, action: "accept" | "dismiss") => {
-      updateState((prev) => {
-        if (action === "accept") {
-          const { target, opposite } = toggleExclusiveId(
-            prev.acceptedProcurementIds,
-            prev.dismissedProcurementIds,
-            id,
-          );
-          return {
-            ...prev,
-            acceptedProcurementIds: target,
-            dismissedProcurementIds: opposite,
-          };
-        }
-        const { target, opposite } = toggleExclusiveId(
-          prev.dismissedProcurementIds,
-          prev.acceptedProcurementIds,
-          id,
-        );
-        return {
-          ...prev,
-          dismissedProcurementIds: target,
-          acceptedProcurementIds: opposite,
-        };
-      });
+      updateState((prev) => ({
+        ...prev,
+        acceptedProcurementIds:
+          action === "accept"
+            ? toggleInList(prev.acceptedProcurementIds, id)
+            : prev.acceptedProcurementIds.filter((x) => x !== id),
+        dismissedProcurementIds:
+          action === "dismiss"
+            ? toggleInList(prev.dismissedProcurementIds, id)
+            : prev.dismissedProcurementIds.filter((x) => x !== id),
+      }));
     },
     [updateState],
   );
@@ -202,11 +167,5 @@ export function useSimulationState() {
     writeSnapshot(DEFAULT_SIMULATION_STATE);
   }, []);
 
-  return {
-    simState,
-    updateState,
-    toggleTransfer,
-    toggleProcurement,
-    resetSimulation,
-  };
+  return { simState, updateState, toggleTransfer, toggleProcurement, resetSimulation };
 }

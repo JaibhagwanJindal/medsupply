@@ -244,6 +244,7 @@ export function assessFacilityMedicineStock(params: {
   demandMultiplier?: number;
   incomingDelayDays?: number;
   dailyConsumptionOverride?: number;
+  precomputedDailyAverage?: number;
   stockDelta?: number;
   referenceDate?: string;
   thresholds?: StockoutThresholds;
@@ -261,6 +262,7 @@ export function assessFacilityMedicineStock(params: {
     demandMultiplier = 1,
     incomingDelayDays = 0,
     dailyConsumptionOverride,
+    precomputedDailyAverage,
     stockDelta = 0,
     referenceDate = REFERENCE_DATE,
     thresholds = DEFAULT_STOCKOUT_THRESHOLDS,
@@ -277,7 +279,9 @@ export function assessFacilityMedicineStock(params: {
           averageDaily: Math.round(dailyConsumptionOverride * 100) / 100,
           warnings: [] as string[],
         }
-      : calculateAverageDailyConsumption(consumptionHistory, demandMultiplier);
+      : precomputedDailyAverage !== undefined
+        ? { averageDaily: precomputedDailyAverage, warnings: [] as string[] }
+        : calculateAverageDailyConsumption(consumptionHistory, demandMultiplier);
 
   const daysRemaining = calculateDaysRemaining(netResult.netAvailable, avgResult.averageDaily);
   const riskLevel = classifyStockoutRisk(netResult.netAvailable, daysRemaining, thresholds);

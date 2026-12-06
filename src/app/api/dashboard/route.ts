@@ -11,6 +11,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const assessments = facilityId
     ? snapshot.stockoutAssessments.filter((a) => a.facilityId === facilityId)
     : snapshot.stockoutAssessments;
+  const expirySummaries = facilityId
+    ? snapshot.expirySummaries.filter((e) => e.facilityId === facilityId)
+    : snapshot.expirySummaries;
 
   return NextResponse.json({
     referenceDate: snapshot.referenceDate,
@@ -21,6 +24,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     facilities: snapshot.facilities,
     facilityOverviews: snapshot.facilityOverviews,
     stockoutAssessments: assessments,
+    expirySummaries,
     redistributionProposals: snapshot.redistributionProposals.slice(0, 5),
     procurementRecommendations: snapshot.procurementRecommendations.slice(0, 5),
     deterministicSummary: snapshot.deterministicSummary,

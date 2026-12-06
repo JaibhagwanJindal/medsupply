@@ -510,5 +510,179 @@ describe("Procurement Engine & Scenarios", () => {
     expect(recipientAfter?.netAvailableStock).toBe(
       (recipientBefore?.netAvailableStock ?? 0) + firstProposal.recommendedQuantity,
     );
+
+    const afterRejection = computeSupplySnapshot({
+      scenarioId: "normal",
+      overrides: { rejectedTransferIds: [firstProposal.id] },
+    });
+    expect(afterRejection.kpis.suggestedTransfersCount).toBe(
+      normal.kpis.suggestedTransfersCount - 1,
+    );
+  });
+});
+
+describe("Date/Formatting Cache & Multi-Facility Redistribution Edge Cases", () => {
+  it("handles leap years, month/year boundaries, cache eviction, and cache hits accurately", () => {
+    expect(parseIsoDateUtc("2024-02-29")).not.toBeNull();
+    expect(parseIsoDateUtc("2025-02-29")).toBeNull();
+    expect(addDaysIso("2024-02-28", 1)).toBe("2024-02-29");
+    expect(addDaysIso("2026-02-28", 1)).toBe("2026-03-01");
+    expect(addDaysIso("2026-12-30", 5)).toBe("2027-01-04");
+    expect(addDaysIso("2026-03-01", -1)).toBe("2026-02-28");
+    expect(addDaysIso("2026-12-06", Number.NaN)).toBe("2026-12-06");
+    expect(diffDaysUtc("2027-01-04", "2026-12-30")).toBe(5);
+
+    // Exceed 512-entry cache limit and verify eviction + repeated cache hit accuracy
+    for (let i = 0; i < 600; i++) {
+      const d = addDaysIso("2025-01-01", i);
+      expect(parseIsoDateUtc(d)).not.toBeNull();
+    }
+    expect(addDaysIso("2024-02-28", 1)).toBe("2024-02-29");
+    expect(addDaysIso("2024-02-28", 1)).toBe("2024-02-29");
+  });
+
+  it("formats large, zero, and clamped negative quantities accurately in procurement", () => {
+    const largeAssessment = makeAssessment({
+      usableStock: -50,
+      netAvailableStock: 0,
+      confirmedIncomingStock: 0,
+      safetyStock: 500_000,
+      averageDailyConsumption: 50_000_000,
+      daysRemaining: 0,
+      riskLevel: "critical",
+    });
+
+    const orders = generateProcurementRecommendations({
+      medicines: [TEST_MEDICINE],
+      assessments: [largeAssessment],
+      options: { referenceDate: TEST_REF_DATE },
+    });
+
+    expect(orders).toHaveLength(1);
+    expect(orders[0].suggestedOrderQuantity).toBe(950_500_000);
+    expect(orders[0].explanation).toContain("950,500,000");
+    expect(orders[0].explanation).toContain("Net stock (0) + confirmed incoming (0)");
+  });
+
+  it("enforces medicine compatibility, shared donor depletion, and no-donor/no-receiver states", () => {
+    const medY: Medicine = { ...TEST_MEDICINE, id: "MED-Y", name: "Medicine Y" };
+    const facA: Facility = {
+      ...FACILITY_A,
+      transitLeadTimeDays: { "fac-a": 0, "fac-b": 1, "fac-c": 1 },
+    };
+    const facB: Facility = {
+      ...FACILITY_B,
+      transitLeadTimeDays: { "fac-a": 1, "fac-b": 0, "fac-c": 1 },
+    };
+    const facC: Facility = {
+      ...FACILITY_C,
+      transitLeadTimeDays: { "fac-a": 1, "fac-b": 1, "fac-c": 0 },
+    };
+
+    // Two recipients for MED-X sharing one donor (fac-b); fac-a is healthy for MED-Y only
+    const assessments: StockoutAssessment[] = [
+      makeAssessment({
+        facilityId: "fac-a",
+        facilityName: "Facility A",
+        medicineId: "MED-X",
+        usableStock: 10,
+        netAvailableStock: 10,
+        safetyStock: 30,
+        averageDailyConsumption: 5,
+        daysRemaining: 2,
+        riskLevel: "critical",
+      }),
+      makeAssessment({
+        facilityId: "fac-c",
+        facilityName: "Facility C",
+        medicineId: "MED-X",
+        usableStock: 15,
+        netAvailableStock: 15,
+        safetyStock: 30,
+        averageDailyConsumption: 5,
+        daysRemaining: 3,
+        riskLevel: "critical",
+      }),
+      makeAssessment({
+        facilityId: "fac-b",
+        facilityName: "Facility B",
+        medicineId: "MED-X",
+        usableStock: 120,
+        netAvailableStock: 120,
+        safetyStock: 20,
+        averageDailyConsumption: 4, // retain floor = 20 + 28 = 48 -> surplus = 72
+        daysRemaining: 30,
+        riskLevel: "healthy",
+      }),
+      // MED-Y has surplus at fac-a but NO eligible receiver (fac-b is healthy; fac-c has no MED-Y line)
+      makeAssessment({
+        facilityId: "fac-a",
+        facilityName: "Facility A",
+        medicineId: "MED-Y",
+        medicineName: "Medicine Y",
+        usableStock: 500,
+        netAvailableStock: 500,
+        safetyStock: 20,
+        averageDailyConsumption: 5,
+        daysRemaining: 100,
+        riskLevel: "healthy",
+      }),
+      makeAssessment({
+        facilityId: "fac-b",
+        facilityName: "Facility B",
+        medicineId: "MED-Y",
+        medicineName: "Medicine Y",
+        usableStock: 300,
+        netAvailableStock: 300,
+        safetyStock: 20,
+        averageDailyConsumption: 5,
+        daysRemaining: 60,
+        riskLevel: "healthy",
+      }),
+    ];
+
+    const batches: BatchRecord[] = [
+      {
+        batchId: "BX-1",
+        medicineId: "MED-X",
+        facilityId: "fac-b",
+        quantity: 120,
+        manufacturingDate: "2026-01-01",
+        expiryDate: "2027-06-01",
+      },
+      {
+        batchId: "BY-1",
+        medicineId: "MED-Y",
+        facilityId: "fac-a",
+        quantity: 500,
+        manufacturingDate: "2026-01-01",
+        expiryDate: "2027-06-01",
+      },
+    ];
+
+    const proposals = generateRedistributionProposals({
+      facilities: [facA, facB, facC],
+      medicines: [TEST_MEDICINE, medY],
+      assessments,
+      batches,
+      expirySummaries: [],
+      options: { referenceDate: TEST_REF_DATE },
+    });
+
+    // Only MED-X transfers; total transferred from fac-b cannot exceed its 72-unit surplus
+    expect(proposals.every((p) => p.medicineId === "MED-X")).toBe(true);
+    const totalFromB = proposals.reduce((s, p) => s + p.recommendedQuantity, 0);
+    expect(totalFromB).toBeLessThanOrEqual(72);
+
+    // No eligible donor case (all critical)
+    const noDonorProposals = generateRedistributionProposals({
+      facilities: [facA, facB],
+      medicines: [TEST_MEDICINE],
+      assessments: [assessments[0]],
+      batches,
+      expirySummaries: [],
+      options: { referenceDate: TEST_REF_DATE },
+    });
+    expect(noDonorProposals).toHaveLength(0);
   });
 });

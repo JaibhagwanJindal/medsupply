@@ -61,11 +61,25 @@ describe("MedSupply Dashboard UI & Accessibility", () => {
     await user.click(acceptBtns[0]);
     expect(screen.getByText(/1 PO\(s\) simulated/i)).toBeInTheDocument();
 
-    // Reports tab
+    // Reports tab + CSV export button
     await user.click(screen.getByRole("button", { name: /Reports/i }));
     expect(screen.getByText("Operational Supply Reports & CSV Exports")).toBeInTheDocument();
+
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:reports-csv");
+    URL.revokeObjectURL = vi.fn();
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    await user.click(screen.getByRole("button", { name: /Stockout CSV/i }));
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+
+    URL.createObjectURL = origCreateUrl;
+    URL.revokeObjectURL = origRevokeUrl;
     await assertNoSevereA11yViolations(container);
-  });
+  }, 25000);
 
   it("switches scenarios, approves a simulated transfer, and resets cleanly", async () => {
     const user = userEvent.setup();

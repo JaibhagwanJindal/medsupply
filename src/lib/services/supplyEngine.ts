@@ -32,7 +32,9 @@ import type {
   SupplyIntelligenceSnapshot,
 } from "@/types/supply";
 
-interface IndexedDataset {
+const INT_FORMATTER = new Intl.NumberFormat("en-US");
+
+interface StaticDatasetIndex {
   batchesByKey: Map<string, BatchRecord[]>;
   historyByKey: Map<string, ConsumptionDay[]>;
   configByKey: Map<string, FacilityMedicineConfig>;
@@ -41,15 +43,15 @@ interface IndexedDataset {
 }
 
 /**
- * Indexes batches, consumption histories, and configs by `facilityId::medicineId`.
+ * Built once at module initialization since simulated baseline tables are immutable.
  */
-function indexSimulatedDataset(): IndexedDataset {
+const STATIC_INDEX: StaticDatasetIndex = (() => {
   const batchesByKey = new Map<string, BatchRecord[]>();
   for (const batch of SIMULATED_BATCHES) {
     const key = `${batch.facilityId}::${batch.medicineId}`;
-    const list = batchesByKey.get(key) ?? [];
-    list.push(batch);
-    batchesByKey.set(key, list);
+    const list = batchesByKey.get(key);
+    if (list) list.push(batch);
+    else batchesByKey.set(key, [batch]);
   }
 
   const historyByKey = new Map<string, ConsumptionDay[]>();
@@ -69,51 +71,55 @@ function indexSimulatedDataset(): IndexedDataset {
     facilityMap: new Map(SIMULATED_FACILITIES.map((f) => [f.id, f])),
     medicineMap: new Map(SIMULATED_MEDICINES.map((m) => [m.id, m])),
   };
-}
+})();
 
 function resolveEffectiveMultiplier(
   scenario: ScenarioDefinition,
   medicine: Medicine,
   customMultiplier: number,
 ): number {
-  const categoryMultiplier =
-    scenario.categoryDemandMultipliers?.[medicine.category] ?? scenario.demandMultiplier;
-  return categoryMultiplier * customMultiplier;
+  return (scenario.categoryDemandMultipliers?.[medicine.category] ?? scenario.demandMultiplier) * customMultiplier;
 }
 
 /**
- * Evaluates base stockout assessments and FEFO expiry summaries across all facility-medicine pairs.
+ * Evaluates base stockout assessments and FEFO expiry summaries in a single pass per pair.
  */
 function evaluateBaseInventory(params: {
-  dataset: IndexedDataset;
   scenario: ScenarioDefinition;
   customMultiplier: number;
   overrides: SimulationOverrides;
   referenceDate: string;
-}): { baseAssessments: StockoutAssessment[]; expirySummaries: ExpirySummaryItem[] } {
-  const { dataset, scenario, customMultiplier, overrides, referenceDate } = params;
+}): {
+  baseAssessments: StockoutAssessment[];
+  expirySummaries: ExpirySummaryItem[];
+  dailyByKey: Map<string, number>;
+} {
+  const { scenario, customMultiplier, overrides, referenceDate } = params;
   const baseAssessments: StockoutAssessment[] = [];
   const expirySummaries: ExpirySummaryItem[] = [];
+  const dailyByKey = new Map<string, number>();
 
   for (const facility of SIMULATED_FACILITIES) {
     for (const medicine of SIMULATED_MEDICINES) {
       const key = `${facility.id}::${medicine.id}`;
-      const config = dataset.configByKey.get(key);
-      if (!config) {
-        continue;
-      }
+      const config = STATIC_INDEX.configByKey.get(key);
+      if (!config) continue;
 
-      const batches = dataset.batchesByKey.get(key) ?? [];
-      const history = dataset.historyByKey.get(key) ?? [];
+      const batches = STATIC_INDEX.batchesByKey.get(key) ?? [];
+      const history = STATIC_INDEX.historyByKey.get(key) ?? [];
       const effectiveMultiplier = resolveEffectiveMultiplier(scenario, medicine, customMultiplier);
       const pairOverride = overrides.facilityMedicineOverrides?.[key];
 
-      const effectiveDaily =
+      const hasOverrideDaily =
         pairOverride?.dailyConsumptionOverride !== undefined &&
         Number.isFinite(pairOverride.dailyConsumptionOverride) &&
-        pairOverride.dailyConsumptionOverride >= 0
-          ? Math.round(pairOverride.dailyConsumptionOverride * 100) / 100
-          : calculateAverageDailyConsumption(history, effectiveMultiplier).averageDaily;
+        pairOverride.dailyConsumptionOverride >= 0;
+
+      const effectiveDaily = hasOverrideDaily
+        ? Math.round((pairOverride?.dailyConsumptionOverride ?? 0) * 100) / 100
+        : calculateAverageDailyConsumption(history, effectiveMultiplier).averageDaily;
+
+      dailyByKey.set(key, effectiveDaily);
 
       const expirySummary = analyzeFacilityMedicineExpiry({
         facility,
@@ -124,198 +130,136 @@ function evaluateBaseInventory(params: {
       });
       expirySummaries.push(expirySummary);
 
-      const usableStock = expirySummary.totalQuantity - expirySummary.expiredQuantity;
-      const assessment = assessFacilityMedicineStock({
-        facility,
-        medicine,
-        config,
-        totalBatchStock: expirySummary.totalQuantity,
-        expiredStock: expirySummary.expiredQuantity,
-        usableStock,
-        earliestExpiryDate: expirySummary.earliestUsableExpiryDate,
-        daysUntilEarliestExpiry: expirySummary.daysUntilEarliestExpiry,
-        consumptionHistory: history,
-        demandMultiplier: effectiveMultiplier,
-        incomingDelayDays: scenario.incomingDelayDays,
-        dailyConsumptionOverride: pairOverride?.dailyConsumptionOverride,
-        stockDelta: pairOverride?.stockDelta ?? 0,
-        referenceDate,
-      });
-      baseAssessments.push(assessment);
+      baseAssessments.push(
+        assessFacilityMedicineStock({
+          facility,
+          medicine,
+          config,
+          totalBatchStock: expirySummary.totalQuantity,
+          expiredStock: expirySummary.expiredQuantity,
+          usableStock: expirySummary.totalQuantity - expirySummary.expiredQuantity,
+          earliestExpiryDate: expirySummary.earliestUsableExpiryDate,
+          daysUntilEarliestExpiry: expirySummary.daysUntilEarliestExpiry,
+          consumptionHistory: history,
+          demandMultiplier: effectiveMultiplier,
+          incomingDelayDays: scenario.incomingDelayDays,
+          precomputedDailyAverage: effectiveDaily,
+          stockDelta: pairOverride?.stockDelta ?? 0,
+          referenceDate,
+        }),
+      );
     }
   }
 
-  return { baseAssessments, expirySummaries };
-}
-
-/**
- * Computes net inbound/outbound transfer quantities from approved simulation proposals.
- */
-function collectApprovedTransferFlows(
-  proposals: RedistributionProposal[],
-  approvedTransferIds: string[],
-): {
-  approvedInboundByKey: Record<string, number>;
-  approvedOutboundByKey: Record<string, number>;
-} {
-  const approvedSet = new Set(approvedTransferIds);
-  const approvedInboundByKey: Record<string, number> = {};
-  const approvedOutboundByKey: Record<string, number> = {};
-
-  for (const proposal of proposals) {
-    if (!approvedSet.has(proposal.id)) {
-      continue;
-    }
-    const destKey = `${proposal.destinationFacilityId}::${proposal.medicineId}`;
-    const srcKey = `${proposal.sourceFacilityId}::${proposal.medicineId}`;
-    approvedInboundByKey[destKey] =
-      (approvedInboundByKey[destKey] ?? 0) + proposal.recommendedQuantity;
-    approvedOutboundByKey[srcKey] =
-      (approvedOutboundByKey[srcKey] ?? 0) + proposal.recommendedQuantity;
-  }
-
-  return { approvedInboundByKey, approvedOutboundByKey };
-}
-
-/**
- * Applies approved simulated transfer deltas to produce updated post-transfer assessments.
- */
-function applyTransferDeltas(params: {
-  baseAssessments: StockoutAssessment[];
-  dataset: IndexedDataset;
-  scenario: ScenarioDefinition;
-  customMultiplier: number;
-  overrides: SimulationOverrides;
-  approvedInboundByKey: Record<string, number>;
-  approvedOutboundByKey: Record<string, number>;
-  referenceDate: string;
-}): StockoutAssessment[] {
-  const {
-    baseAssessments,
-    dataset,
-    scenario,
-    customMultiplier,
-    overrides,
-    approvedInboundByKey,
-    approvedOutboundByKey,
-    referenceDate,
-  } = params;
-
-  return baseAssessments.map((base) => {
-    const key = `${base.facilityId}::${base.medicineId}`;
-    const transferDelta = (approvedInboundByKey[key] ?? 0) - (approvedOutboundByKey[key] ?? 0);
-    if (transferDelta === 0) {
-      return base;
-    }
-
-    const facility = dataset.facilityMap.get(base.facilityId);
-    const medicine = dataset.medicineMap.get(base.medicineId);
-    const config = dataset.configByKey.get(key);
-    if (!facility || !medicine || !config) {
-      return base;
-    }
-
-    const history = dataset.historyByKey.get(key) ?? [];
-    const effectiveMultiplier = resolveEffectiveMultiplier(scenario, medicine, customMultiplier);
-    const pairOverride = overrides.facilityMedicineOverrides?.[key];
-
-    return assessFacilityMedicineStock({
-      facility,
-      medicine,
-      config,
-      totalBatchStock: base.totalBatchStock,
-      expiredStock: base.expiredStock,
-      usableStock: base.usableStock + transferDelta,
-      earliestExpiryDate: base.earliestExpiryDate,
-      daysUntilEarliestExpiry: base.daysUntilEarliestExpiry,
-      consumptionHistory: history,
-      demandMultiplier: effectiveMultiplier,
-      incomingDelayDays: scenario.incomingDelayDays,
-      dailyConsumptionOverride: pairOverride?.dailyConsumptionOverride,
-      stockDelta: pairOverride?.stockDelta ?? 0,
-      referenceDate,
-    });
-  });
+  return { baseAssessments, expirySummaries, dailyByKey };
 }
 
 function buildFacilityOverviews(
   assessments: StockoutAssessment[],
   expirySummaries: ExpirySummaryItem[],
 ): FacilityOverview[] {
-  return SIMULATED_FACILITIES.map((facility) => {
-    const facAssessments = assessments.filter((a) => a.facilityId === facility.id);
-    const facExpiry = expirySummaries.filter((e) => e.facilityId === facility.id);
-
-    const totalUsableUnits = facAssessments.reduce((s, a) => s + a.usableStock, 0);
-    const totalCapacityUnits = facAssessments.reduce((s, a) => s + a.maxStorageCapacity, 0);
-    const utilizationPct =
-      totalCapacityUnits > 0 ? Math.round((totalUsableUnits / totalCapacityUnits) * 100) : 0;
-
-    return {
+  const accumulators = new Map<string, FacilityOverview>();
+  for (const facility of SIMULATED_FACILITIES) {
+    accumulators.set(facility.id, {
       facility,
-      totalUsableUnits,
-      totalCapacityUnits,
-      utilizationPct,
-      criticalCount: facAssessments.filter((a) => a.riskLevel === "critical").length,
-      highRiskCount: facAssessments.filter((a) => a.riskLevel === "high").length,
-      moderateRiskCount: facAssessments.filter((a) => a.riskLevel === "moderate").length,
-      healthyCount: facAssessments.filter((a) => a.riskLevel === "healthy").length,
-      expiringSoonBatches: facExpiry.reduce(
-        (s, e) => s + e.batches.filter((b) => b.isExpiringSoon).length,
-        0,
-      ),
-      potentialWastageUnits: facExpiry.reduce((s, e) => s + e.estimatedWastageQuantity, 0),
-    };
-  });
+      totalUsableUnits: 0,
+      totalCapacityUnits: 0,
+      utilizationPct: 0,
+      criticalCount: 0,
+      highRiskCount: 0,
+      moderateRiskCount: 0,
+      healthyCount: 0,
+      expiringSoonBatches: 0,
+      potentialWastageUnits: 0,
+    });
+  }
+
+  for (const item of assessments) {
+    const ov = accumulators.get(item.facilityId);
+    if (!ov) continue;
+    ov.totalUsableUnits += item.usableStock;
+    ov.totalCapacityUnits += item.maxStorageCapacity;
+    if (item.riskLevel === "critical") ov.criticalCount += 1;
+    else if (item.riskLevel === "high") ov.highRiskCount += 1;
+    else if (item.riskLevel === "moderate") ov.moderateRiskCount += 1;
+    else ov.healthyCount += 1;
+  }
+
+  for (const exp of expirySummaries) {
+    const ov = accumulators.get(exp.facilityId);
+    if (!ov) continue;
+    ov.potentialWastageUnits += exp.estimatedWastageQuantity;
+    for (const b of exp.batches) {
+      if (b.isExpiringSoon) ov.expiringSoonBatches += 1;
+    }
+  }
+
+  const result: FacilityOverview[] = [];
+  for (const ov of accumulators.values()) {
+    ov.utilizationPct =
+      ov.totalCapacityUnits > 0
+        ? Math.round((ov.totalUsableUnits / ov.totalCapacityUnits) * 100)
+        : 0;
+    result.push(ov);
+  }
+  return result;
 }
 
-function buildDashboardKpis(params: {
-  assessments: StockoutAssessment[];
-  expirySummaries: ExpirySummaryItem[];
-  activeProposals: RedistributionProposal[];
-  procurements: ProcurementRecommendation[];
-}): DashboardKPIs {
-  const { assessments, expirySummaries, activeProposals, procurements } = params;
+function buildDashboardKpis(
+  assessments: StockoutAssessment[],
+  expirySummaries: ExpirySummaryItem[],
+  activeProposals: RedistributionProposal[],
+  procurements: ProcurementRecommendation[],
+): DashboardKPIs {
+  const atRiskMedicines = new Set<string>();
+  let criticalStockoutCount = 0;
+  for (const a of assessments) {
+    if (a.riskLevel === "critical") {
+      criticalStockoutCount += 1;
+      atRiskMedicines.add(a.medicineId);
+    } else if (a.riskLevel === "high") {
+      atRiskMedicines.add(a.medicineId);
+    }
+  }
 
-  const atRiskMedicines = new Set(
-    assessments
-      .filter((a) => a.riskLevel === "critical" || a.riskLevel === "high")
-      .map((a) => a.medicineId),
-  );
-  const expiringSoonMedicines = new Set(
-    expirySummaries
-      .filter((e) => e.expiringWithin30DaysQuantity > 0 || e.expiredQuantity > 0)
-      .map((e) => e.medicineId),
-  );
+  const expiringSoonMedicines = new Set<string>();
+  let totalPotentialWastageUnits = 0;
+  for (const e of expirySummaries) {
+    totalPotentialWastageUnits += e.estimatedWastageQuantity;
+    if (e.expiringWithin30DaysQuantity > 0 || e.expiredQuantity > 0) {
+      expiringSoonMedicines.add(e.medicineId);
+    }
+  }
+
+  let totalTransferUnits = 0;
+  let totalValueSaved = 0;
+  for (const p of activeProposals) {
+    totalTransferUnits += p.recommendedQuantity;
+    totalValueSaved += p.estimatedValueSavedUsd;
+  }
 
   return {
     totalMedicinesTracked: SIMULATED_MEDICINES.length,
     facilitiesConnected: SIMULATED_FACILITIES.length,
     medicinesAtStockoutRisk: atRiskMedicines.size,
-    criticalStockoutCount: assessments.filter((a) => a.riskLevel === "critical").length,
+    criticalStockoutCount,
     medicinesExpiringSoon: expiringSoonMedicines.size,
-    totalPotentialWastageUnits: expirySummaries.reduce(
-      (s, e) => s + e.estimatedWastageQuantity,
-      0,
-    ),
+    totalPotentialWastageUnits,
     suggestedTransfersCount: activeProposals.length,
-    totalTransferUnits: activeProposals.reduce((s, p) => s + p.recommendedQuantity, 0),
+    totalTransferUnits,
     procurementOrdersRequired: procurements.length,
-    estimatedValueProtectedUsd:
-      Math.round(activeProposals.reduce((s, p) => s + p.estimatedValueSavedUsd, 0) * 100) / 100,
+    estimatedValueProtectedUsd: Math.round(totalValueSaved * 100) / 100,
   };
 }
 
-function buildDeterministicSummary(params: {
-  scenarioName: string;
-  assessments: StockoutAssessment[];
-  proposals: RedistributionProposal[];
-  procurements: ProcurementRecommendation[];
-  expirySummaries: ExpirySummaryItem[];
-}): DeterministicDecisionSummary {
-  const { scenarioName, assessments, proposals, procurements, expirySummaries } = params;
-
-  const urgentAssessments = [...assessments]
+function buildDeterministicSummary(
+  scenarioName: string,
+  assessments: StockoutAssessment[],
+  proposals: RedistributionProposal[],
+  procurements: ProcurementRecommendation[],
+  expirySummaries: ExpirySummaryItem[],
+): DeterministicDecisionSummary {
+  const urgentAssessments = assessments
     .filter((a) => a.riskLevel === "critical" || a.riskLevel === "high")
     .sort((a, b) => (a.daysRemaining ?? 999) - (b.daysRemaining ?? 999));
 
@@ -331,10 +275,10 @@ function buildDeterministicSummary(params: {
 
   const topProcurements = procurements.slice(0, 4).map(
     (o) =>
-      `Procure ${o.suggestedOrderQuantity.toLocaleString()} ${o.unit} of ${o.medicineName} for ${o.facilityName} by ${o.recommendedOrderDate} (${o.priority.toUpperCase()}, ${o.effectiveLeadTimeDays}d lead time).`,
+      `Procure ${INT_FORMATTER.format(o.suggestedOrderQuantity)} ${o.unit} of ${o.medicineName} for ${o.facilityName} by ${o.recommendedOrderDate} (${o.priority.toUpperCase()}, ${o.effectiveLeadTimeDays}d lead time).`,
   );
 
-  const expiryActions = [...expirySummaries]
+  const expiryActions = expirySummaries
     .filter((e) => e.estimatedWastageQuantity > 0)
     .sort((a, b) => b.estimatedWastageQuantity - a.estimatedWastageQuantity)
     .slice(0, 3)
@@ -348,13 +292,7 @@ function buildDeterministicSummary(params: {
       ? `[${scenarioName}] ${urgentAssessments.length} facility-medicine lines face urgent (<7d) stockout risk; ${proposals.length} redistribution transfer(s) and ${procurements.length} procurement order(s) recommended.`
       : `[${scenarioName}] All facilities maintain >7 days coverage; ${proposals.length} preventive transfer(s) and ${procurements.length} scheduled replenishment(s) identified.`;
 
-  return {
-    headline,
-    topRisks,
-    topTransfers,
-    topProcurements,
-    expiryActions,
-  };
+  return { headline, topRisks, topTransfers, topProcurements, expiryActions };
 }
 
 /**
@@ -383,9 +321,7 @@ export function computeSupplySnapshot(params?: {
       ? overrides.supplierLeadTimeExtraDays
       : 0;
 
-  const dataset = indexSimulatedDataset();
-  const { baseAssessments, expirySummaries } = evaluateBaseInventory({
-    dataset,
+  const { baseAssessments, expirySummaries, dailyByKey } = evaluateBaseInventory({
     scenario,
     customMultiplier,
     overrides,
@@ -404,21 +340,52 @@ export function computeSupplySnapshot(params?: {
     },
   });
 
-  const { approvedInboundByKey, approvedOutboundByKey } = collectApprovedTransferFlows(
-    redistributionProposals,
-    overrides.approvedTransferIds ?? [],
-  );
+  const approvedSet = new Set(overrides.approvedTransferIds ?? []);
+  const approvedInboundByKey: Record<string, number> = {};
+  const approvedOutboundByKey: Record<string, number> = {};
 
-  const effectiveAssessments = applyTransferDeltas({
-    baseAssessments,
-    dataset,
-    scenario,
-    customMultiplier,
-    overrides,
-    approvedInboundByKey,
-    approvedOutboundByKey,
-    referenceDate,
-  });
+  if (approvedSet.size > 0) {
+    for (const proposal of redistributionProposals) {
+      if (!approvedSet.has(proposal.id)) continue;
+      const destKey = `${proposal.destinationFacilityId}::${proposal.medicineId}`;
+      const srcKey = `${proposal.sourceFacilityId}::${proposal.medicineId}`;
+      approvedInboundByKey[destKey] =
+        (approvedInboundByKey[destKey] ?? 0) + proposal.recommendedQuantity;
+      approvedOutboundByKey[srcKey] =
+        (approvedOutboundByKey[srcKey] ?? 0) + proposal.recommendedQuantity;
+    }
+  }
+
+  const effectiveAssessments =
+    approvedSet.size === 0
+      ? baseAssessments
+      : baseAssessments.map((base) => {
+          const key = `${base.facilityId}::${base.medicineId}`;
+          const transferDelta = (approvedInboundByKey[key] ?? 0) - (approvedOutboundByKey[key] ?? 0);
+          if (transferDelta === 0) return base;
+
+          const facility = STATIC_INDEX.facilityMap.get(base.facilityId);
+          const medicine = STATIC_INDEX.medicineMap.get(base.medicineId);
+          const config = STATIC_INDEX.configByKey.get(key);
+          if (!facility || !medicine || !config) return base;
+
+          return assessFacilityMedicineStock({
+            facility,
+            medicine,
+            config,
+            totalBatchStock: base.totalBatchStock,
+            expiredStock: base.expiredStock,
+            usableStock: base.usableStock + transferDelta,
+            earliestExpiryDate: base.earliestExpiryDate,
+            daysUntilEarliestExpiry: base.daysUntilEarliestExpiry,
+            consumptionHistory: STATIC_INDEX.historyByKey.get(key) ?? [],
+            demandMultiplier: resolveEffectiveMultiplier(scenario, medicine, customMultiplier),
+            incomingDelayDays: scenario.incomingDelayDays,
+            precomputedDailyAverage: dailyByKey.get(key),
+            stockDelta: overrides.facilityMedicineOverrides?.[key]?.stockDelta ?? 0,
+            referenceDate,
+          });
+        });
 
   const procurementRecommendations = generateProcurementRecommendations({
     medicines: SIMULATED_MEDICINES,
@@ -433,19 +400,22 @@ export function computeSupplySnapshot(params?: {
   });
 
   const rejectedSet = new Set(overrides.rejectedTransferIds ?? []);
-  const activeProposals = redistributionProposals.filter((p) => !rejectedSet.has(p.id));
+  const activeProposals =
+    rejectedSet.size === 0
+      ? redistributionProposals
+      : redistributionProposals.filter((p) => !rejectedSet.has(p.id));
 
   return {
     referenceDate,
     isSimulatedData: true,
     scenario,
     effectiveDemandMultiplier: Math.round(scenario.demandMultiplier * customMultiplier * 100) / 100,
-    kpis: buildDashboardKpis({
-      assessments: effectiveAssessments,
+    kpis: buildDashboardKpis(
+      effectiveAssessments,
       expirySummaries,
       activeProposals,
-      procurements: procurementRecommendations,
-    }),
+      procurementRecommendations,
+    ),
     facilities: SIMULATED_FACILITIES,
     medicines: SIMULATED_MEDICINES,
     facilityOverviews: buildFacilityOverviews(effectiveAssessments, expirySummaries),
@@ -453,12 +423,12 @@ export function computeSupplySnapshot(params?: {
     expirySummaries,
     redistributionProposals,
     procurementRecommendations,
-    deterministicSummary: buildDeterministicSummary({
-      scenarioName: scenario.name,
-      assessments: effectiveAssessments,
-      proposals: activeProposals,
-      procurements: procurementRecommendations,
+    deterministicSummary: buildDeterministicSummary(
+      scenario.name,
+      effectiveAssessments,
+      activeProposals,
+      procurementRecommendations,
       expirySummaries,
-    }),
+    ),
   };
 }

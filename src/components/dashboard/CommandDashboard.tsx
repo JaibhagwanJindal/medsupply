@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import { AlertTriangle, ArrowLeftRight, Building2, Clock, Layers } from "lucide-react";
 import { AiDecisionCard } from "@/components/dashboard/AiDecisionCard";
 import { ExpirySummaryPanel } from "@/components/dashboard/ExpirySummaryPanel";
@@ -38,32 +39,62 @@ export function CommandDashboard({
   onNavigate,
 }: CommandDashboardProps) {
   const { kpis } = snapshot;
-  const approvedSet = new Set(approvedTransferIds);
-  const rejectedSet = new Set(rejectedTransferIds);
 
-  const visibleAssessments =
-    selectedFacilityId === "all"
-      ? snapshot.stockoutAssessments
-      : snapshot.stockoutAssessments.filter((a) => a.facilityId === selectedFacilityId);
+  const {
+    approvedSet,
+    rejectedSet,
+    visibleAssessments,
+    wastageExposure,
+    visibleProposals,
+    stockoutsMitigatedCount,
+    totalWastageUnitsPreventable,
+  } = useMemo(() => {
+    const approved = new Set(approvedTransferIds);
+    const rejected = new Set(rejectedTransferIds);
 
-  const wastageExposure = [...snapshot.expirySummaries]
-    .filter(
-      (e) =>
-        (selectedFacilityId === "all" || e.facilityId === selectedFacilityId) &&
-        (e.expiringWithin30DaysQuantity > 0 || e.expiredQuantity > 0),
-    )
-    .sort((a, b) => b.estimatedWastageQuantity - a.estimatedWastageQuantity);
+    const assessments =
+      selectedFacilityId === "all"
+        ? snapshot.stockoutAssessments
+        : snapshot.stockoutAssessments.filter((a) => a.facilityId === selectedFacilityId);
 
-  const visibleProposals = snapshot.redistributionProposals.filter(
-    (p) =>
-      selectedFacilityId === "all" ||
-      p.sourceFacilityId === selectedFacilityId ||
-      p.destinationFacilityId === selectedFacilityId,
-  );
+    const expiry = snapshot.expirySummaries
+      .filter(
+        (e) =>
+          (selectedFacilityId === "all" || e.facilityId === selectedFacilityId) &&
+          (e.expiringWithin30DaysQuantity > 0 || e.expiredQuantity > 0),
+      )
+      .sort((a, b) => b.estimatedWastageQuantity - a.estimatedWastageQuantity);
 
-  const totalWastageUnitsPreventable = visibleProposals
-    .filter((p) => !rejectedSet.has(p.id))
-    .reduce((s, p) => s + p.wastagePreventedUnits, 0);
+    const proposals = snapshot.redistributionProposals.filter(
+      (p) =>
+        selectedFacilityId === "all" ||
+        p.sourceFacilityId === selectedFacilityId ||
+        p.destinationFacilityId === selectedFacilityId,
+    );
+
+    const activeProposals = proposals.filter((p) => !rejected.has(p.id));
+    const mitigated = new Set(
+      activeProposals
+        .filter(
+          (p) =>
+            (p.recipientRiskBefore === "critical" || p.recipientRiskBefore === "high") &&
+            (p.recipientDaysAfter ?? 0) > (p.recipientDaysBefore ?? 0),
+        )
+        .map((p) => `${p.destinationFacilityId}::${p.medicineId}`),
+    ).size;
+
+    const wastageSaved = activeProposals.reduce((s, p) => s + p.wastagePreventedUnits, 0);
+
+    return {
+      approvedSet: approved,
+      rejectedSet: rejected,
+      visibleAssessments: assessments,
+      wastageExposure: expiry,
+      visibleProposals: proposals,
+      stockoutsMitigatedCount: mitigated,
+      totalWastageUnitsPreventable: wastageSaved,
+    };
+  }, [snapshot, selectedFacilityId, approvedTransferIds, rejectedTransferIds]);
 
   return (
     <div className="space-y-6">
@@ -137,6 +168,7 @@ export function CommandDashboard({
         />
         <SupplyImpactPanel
           kpis={kpis}
+          stockoutsMitigatedCount={stockoutsMitigatedCount}
           totalWastageUnitsPreventable={totalWastageUnitsPreventable}
           onNavigate={onNavigate}
         />
